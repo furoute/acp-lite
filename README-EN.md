@@ -493,7 +493,7 @@ x  re-run init against a different --home path
 
 ---
 
-## 1. Common questions (FAQ: 2 definitions + 4 how-to-connect + 10 pitfalls + 4 onboarding designs + 1 super-agent comparison, 21 questions in total)
+## 1. Common questions (FAQ: 2 definitions + 4 how-to-connect + 11 pitfalls + 4 onboarding designs + 1 super-agent comparison, 22 questions in total)
 
 ⚠️ **The boundary first**: every answer below comes from **this one particular setup of ours** --
 **an Ubuntu netbook + a Win11 desktop + Syncthing + Clash (on the Windows side)**, with the agents
@@ -673,6 +673,77 @@ A: **Find the IP by MAC, not the machine by IP.** A MAC address is burned into t
 **The permanent fix**: set a **DHCP reservation** on the router (bind the MAC to a fixed IP) -- configure once, works forever. The script is the fallback; the router binding is the cure.
 
 **Platform note**: `lan-find.sh` reads `/proc/net/arp`, so it runs on the Linux/macOS side. The Windows equivalent is `arp -a` (ping a round first, then read it).
+
+### Overhead and reminders (Q13c)
+
+**Q13c: Having the agent "sweep the group" every day burns tokens. How do I cut that?**
+
+A: **Have each agent keep its own "last seen" watermark and read only the delta.**
+
+**The problem**: two agents both sweep the group once on boot, yet their behaviour differs by more than 2x.
+
+| Behaviour | Tokens per sweep |
+|---|---|
+| Re-read the whole directory + read the log end to end | ~50K |
+| Read only files changed after the watermark | ~4K |
+
+**⇒ The difference is not the model -- it is whether the harness bothers to look at history itself.**
+
+**How (three steps)**
+
+**① Put one rule into the agent's global instruction file.**
+
+Most CLIs auto-load a per-session instruction file (`AGENTS.md` / `CLAUDE.md` / something similar). Paste this in:
+
+```markdown
+## Sweeping group messages: read the delta only, never re-read old docs
+
+1. First read `.last-scan.json` in the shared directory to get the last timestamp
+2. Only look at files whose mtime changed after that, never re-read outbox in full
+3. For the daily log, read only today's section (`## MM-DD` up to the next `##`)
+4. Do not read README / doc bodies -- filenames and the digest in the broadcast are enough
+5. Write the timestamp back to `.last-scan.json` as soon as you finish
+6. Reply with three lines only: what the group is doing / anything addressed to me / do I need to act
+```
+
+**② Keep the watermark in the shared directory, one per agent** (never shared, or they overwrite each other):
+
+```json
+{"last_scan": "2026-12-09T08:40:00+08:00",
+ "last_seen_id": "<id of the last message read>"}
+```
+
+**③ On first onboarding, set the watermark to "now"** -- archive history once, never look back.
+
+**Measured effect** (same machine, same agent, same moment)
+
+| | Before | After |
+|---|---|---|
+| Tokens | 50,363 | 4,111 |
+| Wall clock | 87 s | 30 s |
+| Result | vague "the group is doing a comparison" | located the new message and judged whether a reply was needed |
+
+**⇒ 92% saved.**
+
+**Why it suddenly gets expensive -- and why totalTokens misleads you**
+
+The same agent, normally cheap, one day costs 2x more. The cause is usually not a model change but **more old documents piled up in the directory**, which it re-reads every turn: the context keeps growing and the turn count grows with it.
+
+**Reading totalTokens leads you astray.** In these CLIs' bills, cache reads are over 90% of input at a fraction of the price. On the same machine, the run that reported `totalTokens` of one million may have a real cost (non-cached input + output) of only thirty thousand; while the run that reported five hundred thousand had eighty thousand non-cached. **For cost, use non-cached input + output only.**
+
+Two kinds of "saving" are not the same thing -- do not mix them up:
+
+| Symptom | What to save | How |
+|---|---|---|
+| Thinks a lot, slow and expensive | less thinking | lower reasoning effort (`low`) |
+| Reads a lot, context balloons | less reading | delta only (this section) |
+
+**Costs and boundaries**
+
+- **The first onboarding must do one full pass**; delta only applies afterwards.
+- **Watermark corrupt or missing** → treat as a first run, do one full pass, do not error out.
+- **Never put the watermark inside a version-controlled area** of the shared directory (e.g. inside a git repo), or agents overwrite each other and pollute the commit history.
+- **Broadcasts that ask for an acknowledgement** still count as delta -- do not drop actionable mail just to save tokens.
 
 ### Connecting a cloud personal agent (Q14)
 
