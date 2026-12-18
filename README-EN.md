@@ -31,7 +31,7 @@ first (how to connect, how to log in, which pitfalls we hit); for "why is it des
 **"2. Appendices"** -- skip them entirely if you just want to use it.
 Placeholders: `<home-dir>` this host's **private** directory | `<shared-dir>` the directory the two machines
 **sync** | `<agent>` / `<peer-agent>` agent names.
-Program version = protocol version = **0.7.1**; the envelope format is defined by `docs/zh/信封格式.md`.
+Program version = protocol version = **0.7.2**; the envelope format is defined by `docs/zh/信封格式.md`.
 
 ---
 

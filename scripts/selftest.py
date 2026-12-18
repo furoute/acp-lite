@@ -766,6 +766,13 @@ def main():
         check("trust 重算名片公钥指纹并拒绝篡改名片",
               "名片公钥与指纹不符" in tampered_trust and "victim" not in trusted_before,
               tampered_trust[:160])
+        tampered_force = run("trust", "--agent", "victim", "--fingerprint", victim_fp,
+                             "--force", home=home_bob, root=sec_root, expect_ok=False)
+        trusted_after_force = (json.loads(trusted_path.read_text(encoding="utf-8"))
+                               if trusted_path.exists() else {})
+        check("trust --force 仍拒绝篡改 pub 的名片",
+              "名片公钥与指纹不符" in tampered_force and "victim" not in trusted_after_force,
+              tampered_force[:160])
         victim_card.write_text(json.dumps(genuine_victim_card, ensure_ascii=False, indent=2),
                                encoding="utf-8")
         run("trust", "--agent", "victim", "--fingerprint", victim_fp,
