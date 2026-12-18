@@ -107,6 +107,15 @@ def read_json(path):
         return None
 
 
+def write_private_json(path, data):
+    """含私钥的文件：写完立刻收紧为仅属主可读写（POSIX 0600；Windows 上尽力而为）。"""
+    write_json(path, data)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 def write_json(path, data):
     """原子写入：先写 .tmp 再 replace（Syncthing 同步目录里必须这样做）。"""
     path = Path(path)
@@ -230,11 +239,13 @@ def verify_envelope(env, root, allow_unsigned=False):
     body = json.loads(json.dumps(env))
     body.get("x", {}).pop("sig", None)
     try:
-        pub = Ed25519PublicKey.from_public_bytes(b64d(card["pub"]))
+        pub_raw = b64d(card["pub"])
+        pub = Ed25519PublicKey.from_public_bytes(pub_raw)
         pub.verify(b64d(sig["value"]), canonical(body))
     except Exception:  # noqa: BLE001
         return False, "bad-signature"
-    if card.get("fingerprint") != sig.get("key"):
+    # 指纹必须由公钥重新算出，不能信名片里自报的字符串（名片在共享目录，人人可写）
+    if fingerprint(pub_raw) != sig.get("key") or card.get("fingerprint") != sig.get("key"):
         return False, "key-mismatch"
     return True, "ok"
 
@@ -341,7 +352,7 @@ def cmd_init(args):
             f"（指纹 {existing.get('fingerprint')}，本机是 {ident['fingerprint']}）。\n"
             f"      agent 名就是身份目录名，两台机器同名会互相覆盖名片、挤进同一个 outbox —— \n"
             f"      请改用限定名（如 {args.agent}@台式机 / {args.agent}@上网本），或加 --force 覆盖。")
-    write_json(identity_path(home), ident)
+    write_private_json(identity_path(home), ident)
     write_json(card_path, {
         "agent": args.agent,
         "display": ident["display"],
@@ -396,6 +407,10 @@ def cmd_trust(args):
     if card and card.get("mode") == "unsigned" and not args.force:
         die(f"{args.agent} 的名片是无签名模式（mode=unsigned）：没有可核对的密钥指纹。\n"
             f"      请先让对方安装 cryptography 重建身份；确要在本机自测中继续请加 --force。")
+    if not card and not args.force:
+        die(f"共享目录里还没有 {args.agent} 的名片，无法核对指纹。\n"
+            f"      请等对方 init 且 Syncthing 把 peers/{args.agent}.json 同步过来后再 trust；\n"
+            f"      确要先记下带外指纹，请加 --force（风险自负：之后验签仍会按指纹重算，不符一律拒收）。")
     if card and card.get("fingerprint") != args.fingerprint:
         die(f"指纹不符！名片上是 {card.get('fingerprint')}，你核对的是 {args.fingerprint}")
     data = read_json(home / "trusted.json") or {}
@@ -902,7 +917,7 @@ def cmd_userkey(args):
                                              serialization.PublicFormat.Raw)
     salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
     ct = AESGCM(_derive_key(passphrase, salt)).encrypt(nonce, priv_raw, b"acp-l2")
-    write_json(home / "userkey.json", {
+    write_private_json(home / "userkey.json", {
         "alg": "ed25519+aesgcm+scrypt", "salt": b64e(salt), "nonce": b64e(nonce),
         "ct": b64e(ct), "pub": b64e(pub_raw), "fingerprint": fingerprint(pub_raw),
         "created_at": now_iso(),
