@@ -52,7 +52,7 @@ except Exception:  # noqa: BLE001
     HAVE_CRYPTO = False
 
 NAME = "ACP-lite (Agent Connect Personal)"
-VERSION = "0.7.1"  # 0.7.1 = inbox 执行事实从签名信封重算
+VERSION = "0.7.2"  # 0.7.2 = 公钥指纹重算 / 私钥原子受限写入
 MAX_HOPS = 4
 REQUIRES = ("none", "read", "write", "send", "pay", "delete")
 GATED = ("write", "send", "pay", "delete")  # 必须有人签发放行票的出口动作
@@ -108,12 +108,30 @@ def read_json(path):
 
 
 def write_private_json(path, data):
-    """含私钥的文件：写完立刻收紧为仅属主可读写（POSIX 0600；Windows 上尽力而为）。"""
-    write_json(path, data)
+    """含私钥的文件：以 0600 创建临时文件，再用原子替换落位。
+
+    POSIX 下新文件和最终文件均为 0600。Windows 上 os.chmod(0o600) 不改变 ACL，
+    访问控制仍依赖用户目录与文件的 ACL 配置。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"~syncthing~{path.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False, indent=2))
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def write_json(path, data):
@@ -413,6 +431,17 @@ def cmd_trust(args):
             f"      确要先记下带外指纹，请加 --force（风险自负：之后验签仍会按指纹重算，不符一律拒收）。")
     if card and card.get("fingerprint") != args.fingerprint:
         die(f"指纹不符！名片上是 {card.get('fingerprint')}，你核对的是 {args.fingerprint}")
+    if card and (card.get("mode") != "unsigned" or card.get("pub")):
+        try:
+            pub_raw = base64.b64decode(card.get("pub") or "", validate=True)
+        except Exception:  # noqa: BLE001
+            pub_raw = b""
+        if not pub_raw:
+            die(f"{args.agent} 的名片公钥（pub）缺失或无效，无法核对指纹。")
+        pub_fp = fingerprint(pub_raw)
+        if pub_fp != card.get("fingerprint") or pub_fp != args.fingerprint:
+            die(f"名片公钥与指纹不符！由名片公钥重算得到 {pub_fp}，"
+                f"名片标注 {card.get('fingerprint')}，你核对的是 {args.fingerprint}")
     data = read_json(home / "trusted.json") or {}
     old = data.get(args.agent)
     if old and old != args.fingerprint and not args.force:
@@ -1023,7 +1052,8 @@ def main(argv=None):
     p = sub.add_parser("init", help="生成身份与名片")
     p.add_argument("--agent", required=True, help="本机 agent 名（如 codex）")
     p.add_argument("--display", help="显示名（如 Codex@台式机）")
-    p.add_argument("--force", action="store_true")
+    p.add_argument("--force", action="store_true",
+                   help="强制重建已有身份、覆盖同名名片，或跳过非空目录拦截")
     p.set_defaults(func=cmd_init)
 
     sub.add_parser("status", help="查看身份/信任/收件箱/刹车状态").set_defaults(func=cmd_status)
@@ -1032,7 +1062,7 @@ def main(argv=None):
     p.add_argument("--agent", required=True)
     p.add_argument("--fingerprint", required=True)
     p.add_argument("--force", action="store_true",
-                   help="指纹与已记录不符、或对方为无签名模式时，仍强制更新")
+                   help="名片缺失、名片为无签名模式、或指纹与已记录不符时，仍强制更新")
     p.set_defaults(func=cmd_trust)
 
     p = sub.add_parser("send", help="投递一条消息到对方 outbox")
@@ -1076,7 +1106,7 @@ def main(argv=None):
     p.set_defaults(func=cmd_ack)
 
     p = sub.add_parser("userkey", help="创建 L2 人密钥（口令加密，存本机）")
-    p.add_argument("--force", action="store_true")
+    p.add_argument("--force", action="store_true", help="覆盖已有的 L2 人密钥")
     p.add_argument("--passphrase", default=None, help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_userkey)
 

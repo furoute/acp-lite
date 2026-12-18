@@ -692,12 +692,82 @@ def main():
 
         print("27) 0.7.2 安全回归：名片替换 / 缺名片 trust / 私钥权限")
         acp_sec = load_acp_module()
+        check("程序 VERSION 升至 0.7.2", acp_sec.VERSION == "0.7.2", acp_sec.VERSION)
         sec_root = tmp / "security" / "shared"
         home_victim = tmp / "security" / "victim"
         home_bob = tmp / "security" / "bob"
         run("init", "--agent", "victim", home=home_victim, root=sec_root)
         run("init", "--agent", "bob", home=home_bob, root=sec_root)
         victim_fp = card_fp(sec_root, "victim")
+
+        trust_help = run("trust", "--help", home=home_bob, root=sec_root)
+        check("trust --force 帮助说明包含缺名片情形", "名片缺失" in trust_help, trust_help[:160])
+
+        # 私钥临时文件必须从创建瞬间就是 0600，并带 O_EXCL 防止碰撞/劫持。
+        private_ok = tmp / "security" / "private.json"
+        open_calls = []
+        original_open = acp_sec.os.open
+
+        def recording_open(path, flags, mode=0o777):
+            open_calls.append((Path(path), flags, mode))
+            return original_open(path, flags, mode)
+
+        try:
+            acp_sec.os.open = recording_open
+            acp_sec.write_private_json(private_ok, {"secret": True})
+        finally:
+            acp_sec.os.open = original_open
+        create_flags = acp_sec.os.O_CREAT | acp_sec.os.O_EXCL
+        check("私钥临时文件以 O_CREAT|O_EXCL + 0600 创建",
+              len(open_calls) == 1
+              and (open_calls[0][1] & create_flags) == create_flags
+              and open_calls[0][2] == 0o600
+              and json.loads(private_ok.read_text(encoding="utf-8")) == {"secret": True},
+              str(open_calls))
+
+        # chmod 失败必须上抛，且不能替换已经存在的目标文件。
+        private_fail = tmp / "security" / "private-fail.json"
+        private_fail.write_text('{"old": true}', encoding="utf-8")
+        original_chmod = acp_sec.os.chmod
+
+        def failing_chmod(*args, **kwargs):
+            raise OSError("simulated chmod failure")
+
+        chmod_raised = False
+        try:
+            acp_sec.os.chmod = failing_chmod
+            try:
+                acp_sec.write_private_json(private_fail, {"new": True})
+            except OSError:
+                chmod_raised = True
+        finally:
+            acp_sec.os.chmod = original_chmod
+        check("chmod 失败向上抛出且不替换原文件",
+              chmod_raised
+              and json.loads(private_fail.read_text(encoding="utf-8")) == {"old": True}
+              and not list(private_fail.parent.glob("~syncthing~private-fail.json.*.tmp")),
+              "chmod 异常被吞掉或临时文件未清理")
+
+        attacker = acp_sec.Ed25519PrivateKey.generate()
+        attacker_pub = attacker.public_key().public_bytes(
+            acp_sec.serialization.Encoding.Raw,
+            acp_sec.serialization.PublicFormat.Raw)
+        victim_card = sec_root / "peers" / "victim.json"
+        genuine_victim_card = json.loads(victim_card.read_text(encoding="utf-8"))
+        tampered_card = dict(genuine_victim_card)
+        tampered_card["pub"] = acp_sec.b64e(attacker_pub)
+        victim_card.write_text(json.dumps(tampered_card, ensure_ascii=False, indent=2),
+                               encoding="utf-8")
+        tampered_trust = run("trust", "--agent", "victim", "--fingerprint", victim_fp,
+                             home=home_bob, root=sec_root, expect_ok=False)
+        trusted_path = home_bob / "trusted.json"
+        trusted_before = (json.loads(trusted_path.read_text(encoding="utf-8"))
+                          if trusted_path.exists() else {})
+        check("trust 重算名片公钥指纹并拒绝篡改名片",
+              "名片公钥与指纹不符" in tampered_trust and "victim" not in trusted_before,
+              tampered_trust[:160])
+        victim_card.write_text(json.dumps(genuine_victim_card, ensure_ascii=False, indent=2),
+                               encoding="utf-8")
         run("trust", "--agent", "victim", "--fingerprint", victim_fp,
             home=home_bob, root=sec_root)
 
@@ -717,11 +787,6 @@ def main():
 
         # 回归 tools/poc_card_substitution.py：替换名片公钥但保留受害者指纹，
         # 再用攻击者私钥签名并冒填受害者指纹。修复后必须判为 key-mismatch。
-        attacker = acp_sec.Ed25519PrivateKey.generate()
-        attacker_pub = attacker.public_key().public_bytes(
-            acp_sec.serialization.Encoding.Raw,
-            acp_sec.serialization.PublicFormat.Raw)
-        victim_card = sec_root / "peers" / "victim.json"
         card = json.loads(victim_card.read_text(encoding="utf-8"))
         card["pub"] = acp_sec.b64e(attacker_pub)
         victim_card.write_text(json.dumps(card, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -753,7 +818,7 @@ def main():
         else:
             perm_check = "私钥文件权限收紧为 POSIX 0600"
             SKIP.append(perm_check)
-            print(f"  ⏭️ {perm_check}  — 跳过：Windows 不支持 POSIX 权限位，chmod 仅尽力而为")
+            print(f"  ⏭️ {perm_check}  — 跳过：Windows 上 os.chmod(0o600) 不改变 ACL")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
